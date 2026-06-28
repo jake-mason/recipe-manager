@@ -4,27 +4,40 @@
 
 IMPORT_GROCERIES=false
 SYNC_ICLOUD=false
+INSTRUCTIONS=""
 POSITIONAL=()
 
-for arg in "$@"; do
-    case "$arg" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --groceries)
             IMPORT_GROCERIES=true
+            shift
             ;;
         --sync)
             SYNC_ICLOUD=true
+            shift
+            ;;
+        --instructions)
+            INSTRUCTIONS="$2"
+            shift 2
+            ;;
+        --instructions=*)
+            INSTRUCTIONS="${1#*=}"
+            shift
             ;;
         *)
-            POSITIONAL+=("$arg")
+            POSITIONAL+=("$1")
+            shift
             ;;
     esac
 done
 
 if [ "${#POSITIONAL[@]}" -lt 1 ] || [ "${#POSITIONAL[@]}" -gt 2 ]; then
-    echo "Usage: ./run_docker.sh <recipe_file_or_url> [recipe_name] [--groceries] [--sync]"
+    echo "Usage: ./run_docker.sh <recipe_file_or_url> [recipe_name] [--groceries] [--sync] [--instructions \"text\"]"
     echo "Example: ./run_docker.sh /path/to/shared/recipes/lasagna.pdf lasagna"
     echo "         ./run_docker.sh /path/to/shared/recipes/pizza.jpg"
     echo "         ./run_docker.sh https://example.com/recipe/print/ lasagna --groceries"
+    echo "         ./run_docker.sh recipe.pdf --instructions \"swap chicken for tofu\""
     exit 1
 fi
 
@@ -47,6 +60,10 @@ else
     export INPUT_DIR=$(dirname "$INPUT_PATH")
     export FILENAME=$(basename "$INPUT_PATH")
     PARSER_COMMAND=("python3" "processing/parse_recipe.py" "/input/${FILENAME}")
+fi
+
+if [ -n "$INSTRUCTIONS" ]; then
+    PARSER_COMMAND+=("--instructions" "$INSTRUCTIONS")
 fi
 
 export OUTPUT_DIR="${PROJECT_DIR}/data"
