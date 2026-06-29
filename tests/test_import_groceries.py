@@ -10,8 +10,11 @@ from groceries.import_groceries import (
     IngredientItem,
     _applescript_escape,
     add_to_reminders,
+    aggregated_items,
     parse_ingredients_json,
+    recipe_display_name,
     resolve_ingredients_file,
+    resolve_scale_factor,
 )
 
 
@@ -32,6 +35,15 @@ class TestParseIngredientsJson:
         ])
         items = parse_ingredients_json(path)
         assert [i.name for i in items] == ["Chicken breast (1 lb)", "Garlic (3 cloves)"]
+
+    def test_scale_factor_scales_quantities(self, tmp_path):
+        path = self._write(tmp_path, [
+            {"name": "Flour", "quantity": "1 1/2 cups", "prep_note": "", "section": "", "optional": False},
+            {"name": "Egg", "quantity": "2", "prep_note": "", "section": "", "optional": False},
+            {"name": "Salt", "quantity": "to taste", "prep_note": "", "section": "", "optional": False},
+        ])
+        items = parse_ingredients_json(path, scale_factor=2)
+        assert [i.name for i in items] == ["Flour (3 cups)", "Egg (4)", "Salt (to taste)"]
 
     def test_omits_quantity_when_empty(self, tmp_path):
         path = self._write(tmp_path, [
@@ -125,6 +137,83 @@ class TestResolveIngredientsFile:
     def test_missing_file_path_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             resolve_ingredients_file(None, tmp_path / "does_not_exist.json", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# resolve_scale_factor
+# ---------------------------------------------------------------------------
+
+class TestResolveScaleFactor:
+    def _recipe(self, tmp_path, servings=None):
+        path = tmp_path / "ingredients.json"
+        path.write_text("[]", encoding="utf-8")
+        if servings is not None:
+            (tmp_path / "metadata.json").write_text(
+                json.dumps({"servings": servings}), encoding="utf-8")
+        return path
+
+    def test_explicit_scale_wins(self, tmp_path):
+        path = self._recipe(tmp_path, servings="4")
+        assert resolve_scale_factor(path, 3.0, None) == 3.0
+
+    def test_neither_returns_one(self, tmp_path):
+        path = self._recipe(tmp_path)
+        assert resolve_scale_factor(path, None, None) == 1.0
+
+    def test_servings_uses_metadata_base(self, tmp_path):
+        path = self._recipe(tmp_path, servings="4 servings")
+        assert resolve_scale_factor(path, None, 8.0) == 2.0
+
+    def test_servings_without_metadata_falls_back_to_one(self, tmp_path):
+        path = self._recipe(tmp_path)  # no metadata.json
+        assert resolve_scale_factor(path, None, 8.0) == 1.0
+
+    def test_servings_with_unparseable_base_falls_back(self, tmp_path):
+        path = self._recipe(tmp_path, servings="a lot")
+        assert resolve_scale_factor(path, None, 8.0) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# recipe_display_name / aggregated_items
+# ---------------------------------------------------------------------------
+
+class TestRecipeDisplayName:
+    def test_uses_metadata_title(self, tmp_path):
+        rdir = tmp_path / "tuscan-chicken"
+        rdir.mkdir()
+        (rdir / "ingredients.json").write_text("[]", encoding="utf-8")
+        (rdir / "metadata.json").write_text(json.dumps({"title": "Tuscan Chicken"}), encoding="utf-8")
+        assert recipe_display_name(rdir / "ingredients.json", "tuscan-chicken") == "Tuscan Chicken"
+
+    def test_falls_back_to_humanized_slug(self, tmp_path):
+        rdir = tmp_path / "shrimp-and-grits"
+        rdir.mkdir()
+        (rdir / "ingredients.json").write_text("[]", encoding="utf-8")
+        assert recipe_display_name(rdir / "ingredients.json", "shrimp-and-grits") == "Shrimp and Grits"
+
+
+class TestAggregatedItems:
+    def _recipe(self, tmp_path, slug, ingredients, title=None):
+        rdir = tmp_path / slug
+        rdir.mkdir()
+        (rdir / "ingredients.json").write_text(json.dumps(ingredients), encoding="utf-8")
+        if title:
+            (rdir / "metadata.json").write_text(json.dumps({"title": title}), encoding="utf-8")
+        return rdir / "ingredients.json"
+
+    def test_merges_two_recipes(self, tmp_path):
+        p1 = self._recipe(tmp_path, "soup", [{"name": "Onion", "quantity": "2"}], title="Soup")
+        p2 = self._recipe(tmp_path, "stew", [{"name": "onion", "quantity": "1"}], title="Stew")
+        items = aggregated_items([p1, p2], ["soup", "stew"], include_optional=False,
+                                 scale=None, servings=None)
+        assert len(items) == 1
+        assert items[0].name == "Onion (3)"
+        assert items[0].recipe_name == "Soup + Stew"
+
+    def test_applies_scale(self, tmp_path):
+        p1 = self._recipe(tmp_path, "soup", [{"name": "Broth", "quantity": "2 cups"}], title="Soup")
+        items = aggregated_items([p1], ["soup"], include_optional=False, scale=2, servings=None)
+        assert items[0].name == "Broth (4 cups)"
 
 
 # ---------------------------------------------------------------------------

@@ -8,11 +8,16 @@ import pytest
 
 from processing.parse_recipe import (
     Ingredient,
+    ParsedRecipe,
     _instruction_lines,
+    _iso_duration_to_human,
+    _json_ld_tags,
     _recipe_objects_from_json_ld,
+    build_metadata,
     convert_with_pandoc,
     extract_json_ld_recipe,
     get_images_from_bytes,
+    humanize_slug,
     is_url,
     load_recipe_source,
     recipe_from_json_ld,
@@ -210,38 +215,33 @@ class TestRecipeFromJsonLd:
         }
 
     def test_slug(self):
-        slug, _, _ = recipe_from_json_ld(self._base_recipe())
-        assert slug == "classic-lasagna"
+        assert recipe_from_json_ld(self._base_recipe()).slug == "classic-lasagna"
 
     def test_ingredients_structured(self):
-        _, ingredients, _ = recipe_from_json_ld(self._base_recipe())
-        names = [i.name for i in ingredients]
+        names = [i.name for i in recipe_from_json_ld(self._base_recipe()).ingredients]
         assert "Lasagna noodles (12)" in names
         assert "Ricotta cheese (2 cups)" in names
 
     def test_steps_markdown(self):
-        _, _, steps = recipe_from_json_ld(self._base_recipe())
+        steps = recipe_from_json_ld(self._base_recipe()).steps
         assert "1. Boil noodles." in steps
         assert "2. Layer with cheese." in steps
 
     def test_missing_instructions(self):
         recipe = self._base_recipe()
         del recipe["recipeInstructions"]
-        _, _, steps = recipe_from_json_ld(recipe)
-        assert steps == ""
+        assert recipe_from_json_ld(recipe).steps == ""
 
     def test_ingredients_as_string(self):
         recipe = self._base_recipe()
         recipe["recipeIngredient"] = "Egg (1)\nButter (2 tbsp)"
-        _, ingredients, _ = recipe_from_json_ld(recipe)
-        names = [i.name for i in ingredients]
+        names = [i.name for i in recipe_from_json_ld(recipe).ingredients]
         assert "Egg (1)" in names
         assert "Butter (2 tbsp)" in names
 
     def test_missing_name_falls_back(self):
         recipe = {"recipeIngredient": [], "recipeInstructions": []}
-        slug, _, _ = recipe_from_json_ld(recipe)
-        assert slug == "unknown-recipe"
+        assert recipe_from_json_ld(recipe).slug == "unknown-recipe"
 
     def test_headline_used_when_no_name(self):
         recipe = {
@@ -249,8 +249,25 @@ class TestRecipeFromJsonLd:
             "recipeIngredient": [],
             "recipeInstructions": [],
         }
-        slug, _, _ = recipe_from_json_ld(recipe)
-        assert slug == "banana-bread"
+        assert recipe_from_json_ld(recipe).slug == "banana-bread"
+
+    def test_metadata_extracted(self):
+        recipe = self._base_recipe()
+        recipe.update({
+            "name": "Classic Lasagna",
+            "recipeYield": "8 servings",
+            "prepTime": "PT30M",
+            "cookTime": "PT1H15M",
+            "recipeCuisine": "Italian",
+            "keywords": "pasta, baked, comfort food",
+        })
+        parsed = recipe_from_json_ld(recipe)
+        assert parsed.title == "Classic Lasagna"
+        assert parsed.servings == "8 servings"
+        assert parsed.prep_time == "30 minutes"
+        assert parsed.cook_time == "1 hour 15 minutes"
+        assert parsed.cuisine == "Italian"
+        assert parsed.tags == ["pasta", "baked", "comfort food"]
 
 
 # ---------------------------------------------------------------------------
@@ -308,40 +325,81 @@ def _ing(name: str, quantity: str = "") -> Ingredient:
     return Ingredient(name=name, quantity=quantity, prep_note="", section="", optional=False)
 
 
+def _recipe(ingredients=None, steps="", **meta) -> ParsedRecipe:
+    return ParsedRecipe(slug="test-recipe", ingredients=ingredients or [], steps=steps, **meta)
+
+
 class TestWriteRecipeOutput:
     def test_creates_files(self, tmp_path):
-        ingredients_file, steps_file = write_recipe_output(
-            str(tmp_path), "test-recipe", [_ing("Egg", "2")], "1. Boil water."
+        ingredients_file, steps_file, metadata_file = write_recipe_output(
+            str(tmp_path), "test-recipe", _recipe([_ing("Egg", "2")], "1. Boil water.")
         )
         assert ingredients_file.exists()
         assert steps_file.exists()
+        assert metadata_file.exists()
 
     def test_ingredients_content(self, tmp_path):
-        ingredients_file, _ = write_recipe_output(
-            str(tmp_path), "test-recipe", [_ing("Egg", "2")], "1. Boil."
+        ingredients_file, _, _ = write_recipe_output(
+            str(tmp_path), "test-recipe", _recipe([_ing("Egg", "2")], "1. Boil.")
         )
         data = json.loads(ingredients_file.read_text())
         assert any(i["name"] == "Egg" and i["quantity"] == "2" for i in data)
 
     def test_steps_content(self, tmp_path):
-        _, steps_file = write_recipe_output(
-            str(tmp_path), "test-recipe", [_ing("Egg", "2")], "1. Boil."
+        _, steps_file, _ = write_recipe_output(
+            str(tmp_path), "test-recipe", _recipe([_ing("Egg", "2")], "1. Boil.")
         )
         content = steps_file.read_text()
         assert content.startswith("# Steps\n")
         assert "1. Boil." in content
 
     def test_empty_ingredients_writes_empty_array(self, tmp_path):
-        ingredients_file, _ = write_recipe_output(str(tmp_path), "test-recipe", [], "")
+        ingredients_file, _, _ = write_recipe_output(str(tmp_path), "test-recipe", _recipe())
         assert json.loads(ingredients_file.read_text()) == []
 
     def test_empty_steps_writes_fallback(self, tmp_path):
-        _, steps_file = write_recipe_output(str(tmp_path), "test-recipe", [], "")
+        _, steps_file, _ = write_recipe_output(str(tmp_path), "test-recipe", _recipe())
         assert "No steps/instructions found." in steps_file.read_text()
 
     def test_creates_nested_directory(self, tmp_path):
-        write_recipe_output(str(tmp_path / "output"), "new-recipe", [_ing("Flour", "1 cup")], "1. Mix.")
+        write_recipe_output(str(tmp_path / "output"), "new-recipe", _recipe([_ing("Flour", "1 cup")], "1. Mix."))
         assert (tmp_path / "output" / "new-recipe" / "ingredients.json").exists()
+
+    def test_metadata_content(self, tmp_path):
+        parsed = _recipe(
+            [_ing("Egg", "2")], "1. Boil.",
+            title="Soft Boiled Eggs", servings="2", prep_time="2 minutes",
+            cook_time="6 minutes", cuisine="breakfast", tags=["quick", "protein"],
+        )
+        _, _, metadata_file = write_recipe_output(
+            str(tmp_path), "soft-eggs", parsed, source="https://example.com/eggs"
+        )
+        meta = json.loads(metadata_file.read_text())
+        assert meta["slug"] == "soft-eggs"
+        assert meta["title"] == "Soft Boiled Eggs"
+        assert meta["servings"] == "2"
+        assert meta["cook_time"] == "6 minutes"
+        assert meta["cuisine"] == "breakfast"
+        assert meta["tags"] == ["quick", "protein"]
+        assert meta["source"] == "https://example.com/eggs"
+        assert meta["ingredient_count"] == 1
+        assert "parsed_at" in meta
+
+    def test_metadata_title_falls_back_to_slug(self, tmp_path):
+        _, _, metadata_file = write_recipe_output(
+            str(tmp_path), "shrimp-and-grits", _recipe([_ing("Shrimp")], "1. Cook.")
+        )
+        meta = json.loads(metadata_file.read_text())
+        assert meta["title"] == "Shrimp and Grits"
+
+    def test_updates_index(self, tmp_path):
+        write_recipe_output(
+            str(tmp_path), "tuscan-chicken",
+            _recipe([_ing("Chicken", "1 lb")], "1. Cook.", title="Tuscan Chicken"),
+        )
+        index = json.loads((tmp_path / "index.json").read_text())
+        assert any(r["slug"] == "tuscan-chicken" and r["title"] == "Tuscan Chicken"
+                   for r in index["recipes"])
 
 
 # ---------------------------------------------------------------------------
@@ -403,3 +461,73 @@ class TestLoadRecipeSourcePandoc:
             loaded = load_recipe_source(str(f))
         mock_conv.assert_not_called()
         assert loaded["text"] == "plain recipe text"
+
+
+# ---------------------------------------------------------------------------
+# Metadata helpers
+# ---------------------------------------------------------------------------
+
+class TestHumanizeSlug:
+    def test_basic(self):
+        assert humanize_slug("tuscan-chicken") == "Tuscan Chicken"
+
+    def test_keeps_small_words_lowercase(self):
+        assert humanize_slug("shrimp-and-grits") == "Shrimp and Grits"
+
+    def test_leading_small_word_capitalized(self):
+        assert humanize_slug("the-best-soup") == "The Best Soup"
+
+    def test_empty(self):
+        assert humanize_slug("") == ""
+
+
+class TestIsoDurationToHuman:
+    def test_minutes(self):
+        assert _iso_duration_to_human("PT30M") == "30 minutes"
+
+    def test_hours_and_minutes(self):
+        assert _iso_duration_to_human("PT1H15M") == "1 hour 15 minutes"
+
+    def test_singular_hour(self):
+        assert _iso_duration_to_human("PT1H") == "1 hour"
+
+    def test_days(self):
+        assert _iso_duration_to_human("P1DT2H") == "1 day 2 hours"
+
+    def test_non_iso_passthrough(self):
+        assert _iso_duration_to_human("about 20 min") == "about 20 min"
+
+    def test_empty(self):
+        assert _iso_duration_to_human("") == ""
+        assert _iso_duration_to_human(None) == ""
+
+
+class TestJsonLdTags:
+    def test_keywords_string_split(self):
+        assert _json_ld_tags({"keywords": "Pasta, Baked, Comfort Food"}) == ["pasta", "baked", "comfort food"]
+
+    def test_keywords_list(self):
+        assert _json_ld_tags({"keywords": ["Vegan", "Quick"]}) == ["vegan", "quick"]
+
+    def test_category_merged_and_deduped(self):
+        tags = _json_ld_tags({"keywords": "soup", "recipeCategory": ["Soup", "Dinner"]})
+        assert tags == ["soup", "dinner"]
+
+    def test_diet_url_trimmed(self):
+        tags = _json_ld_tags({"suitableForDiet": "https://schema.org/VeganDiet"})
+        assert tags == ["vegandiet"]
+
+    def test_empty(self):
+        assert _json_ld_tags({}) == []
+
+
+class TestBuildMetadata:
+    def test_uses_final_name_as_slug(self):
+        parsed = ParsedRecipe(slug="llm-slug", title="My Dish")
+        meta = build_metadata("override-slug", parsed, source="x")
+        assert meta["slug"] == "override-slug"
+        assert meta["title"] == "My Dish"
+
+    def test_title_fallback_from_final_name(self):
+        meta = build_metadata("banana-bread", ParsedRecipe(slug="banana-bread"))
+        assert meta["title"] == "Banana Bread"

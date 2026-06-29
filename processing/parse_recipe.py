@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass, field as dc_field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -75,8 +77,93 @@ class Ingredient(BaseModel):
 
 class RecipeStructure(BaseModel):
     recipe_name_slug: str = Field(description="A concise, URL-friendly, all-lowercase name for this recipe (e.g., 'tuscan-chicken'). Max 4 words.")
+    title: str = Field(default="", description="Human-readable recipe title (e.g., 'Tuscan Chicken'). Empty string if unknown.")
+    servings: str = Field(default="", description="Yield/servings as written (e.g., '4', '4-6 servings', '12 muffins'). Empty string if unspecified.")
+    prep_time: str = Field(default="", description="Preparation time as written (e.g., '15 minutes'). Empty string if unspecified.")
+    cook_time: str = Field(default="", description="Cooking time as written (e.g., '30 minutes', '1 hour'). Empty string if unspecified.")
+    cuisine: str = Field(default="", description="Cuisine or category if evident (e.g., 'Italian', 'dessert'). Empty string if unclear.")
+    tags: List[str] = Field(default_factory=list, description="A few short lowercase keyword tags (e.g., ['vegetarian', 'one-pot', 'weeknight']). Empty list if none apply.")
     ingredients: List[Ingredient] = Field(description="Structured list of ingredients.")
     steps: str = Field(description="The full markdown text for the steps/instructions section")
+
+
+@dataclass
+class ParsedRecipe:
+    """The structured result of parsing one recipe, independent of backend."""
+    slug: str
+    ingredients: List[Ingredient] = dc_field(default_factory=list)
+    steps: str = ""
+    title: str = ""
+    servings: str = ""
+    prep_time: str = ""
+    cook_time: str = ""
+    cuisine: str = ""
+    tags: List[str] = dc_field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.slug or (not self.ingredients and not self.steps)
+
+    def metadata(self) -> Dict[str, Any]:
+        """Non-ingredient/step metadata fields, for metadata.json and the index.
+
+        ``title`` is returned as extracted (possibly empty); callers decide the
+        display fallback so the output folder name can win over the LLM slug.
+        """
+        return {
+            "slug": self.slug,
+            "title": self.title,
+            "servings": self.servings,
+            "prep_time": self.prep_time,
+            "cook_time": self.cook_time,
+            "cuisine": self.cuisine,
+            "tags": list(self.tags),
+        }
+
+
+# Small words kept lowercase when title-casing a slug (e.g. "shrimp-and-grits" -> "Shrimp and Grits").
+_TITLE_LOWERCASE_WORDS = {"a", "an", "and", "as", "at", "but", "by", "for", "in",
+                         "nor", "of", "on", "or", "so", "the", "to", "up", "yet"}
+
+
+def humanize_slug(slug: str) -> str:
+    """Turn a recipe slug into a display title ('tuscan-chicken' -> 'Tuscan Chicken')."""
+    words = slug.replace("-", " ").split()
+    return " ".join(
+        w if (i > 0 and w in _TITLE_LOWERCASE_WORDS) else w.capitalize()
+        for i, w in enumerate(words)
+    )
+
+
+def _parsed_recipe_from_dict(data: Dict[str, Any]) -> ParsedRecipe:
+    """Build a ParsedRecipe from a raw LLM/JSON output dict matching RecipeStructure."""
+    ingredients = [Ingredient(**i) for i in data.get("ingredients", [])]
+    return ParsedRecipe(
+        slug=data.get("recipe_name_slug") or "unknown-recipe",
+        ingredients=ingredients,
+        steps=data.get("steps", "") or "",
+        title=data.get("title", "") or "",
+        servings=data.get("servings", "") or "",
+        prep_time=data.get("prep_time", "") or "",
+        cook_time=data.get("cook_time", "") or "",
+        cuisine=data.get("cuisine", "") or "",
+        tags=list(data.get("tags") or []),
+    )
+
+
+def _recipe_to_cache_payload(parsed: ParsedRecipe) -> Dict[str, Any]:
+    """Serialize a ParsedRecipe to the dict shape `_parsed_recipe_from_dict` reads back."""
+    return {
+        "recipe_name_slug": parsed.slug,
+        "ingredients": [i.model_dump() for i in parsed.ingredients],
+        "steps": parsed.steps,
+        "title": parsed.title,
+        "servings": parsed.servings,
+        "prep_time": parsed.prep_time,
+        "cook_time": parsed.cook_time,
+        "cuisine": parsed.cuisine,
+        "tags": list(parsed.tags),
+    }
 
 
 def is_url(source: str) -> bool:
@@ -254,8 +341,60 @@ def _instruction_lines(instructions: Any) -> List[str]:
     return lines
 
 
-def recipe_from_json_ld(recipe: Dict[str, Any]) -> Tuple[str, List[Ingredient], str]:
-    """Format a schema.org Recipe dict into slug, structured ingredients, steps markdown."""
+def _iso_duration_to_human(value: Any) -> str:
+    """Convert an ISO-8601 duration (e.g. 'PT1H30M') to '1 hour 30 minutes'.
+
+    Returns non-ISO strings unchanged and empty input as ''.
+    """
+    if not value:
+        return ""
+    text = str(value).strip()
+    match = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", text)
+    if not match:
+        return text  # already human-readable
+    days, hours, minutes, _seconds = match.groups()
+    parts = []
+    for amount, unit in ((days, "day"), (hours, "hour"), (minutes, "minute")):
+        if amount and int(amount) > 0:
+            n = int(amount)
+            parts.append(f"{n} {unit}{'s' if n != 1 else ''}")
+    return " ".join(parts)
+
+
+def _json_ld_scalar(value: Any) -> str:
+    """Coerce a JSON-LD field (str / list / dict with 'name') to a flat string."""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return ", ".join(_json_ld_scalar(v) for v in value if _json_ld_scalar(v))
+    if isinstance(value, dict):
+        return _json_ld_scalar(value.get("name") or "")
+    return str(value).strip()
+
+
+def _json_ld_tags(recipe: Dict[str, Any]) -> List[str]:
+    tags: List[str] = []
+    for key in ("keywords", "recipeCategory", "suitableForDiet"):
+        raw = recipe.get(key)
+        if isinstance(raw, str):
+            tags.extend(t.strip() for t in raw.split(","))
+        elif isinstance(raw, list):
+            tags.extend(_json_ld_scalar(t) for t in raw)
+    # Normalize: lowercase, dedupe, drop blanks/URLs (schema.org diet entries are URLs).
+    seen = set()
+    out = []
+    for tag in tags:
+        norm = tag.strip().lower().rsplit("/", 1)[-1]
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def recipe_from_json_ld(recipe: Dict[str, Any]) -> ParsedRecipe:
+    """Format a schema.org Recipe dict into a ParsedRecipe."""
     name = recipe.get("name") or recipe.get("headline") or "unknown-recipe"
     slug = slugify(str(name))
 
@@ -272,7 +411,18 @@ def recipe_from_json_ld(recipe: Dict[str, Any]) -> Tuple[str, List[Ingredient], 
     step_lines = _instruction_lines(instructions)
     steps_md = "\n".join(f"{i}. {line}" for i, line in enumerate(step_lines, 1)) if step_lines else ""
 
-    return slug, ingredients, steps_md
+    title = recipe.get("name") or recipe.get("headline") or ""
+    return ParsedRecipe(
+        slug=slug,
+        ingredients=ingredients,
+        steps=steps_md,
+        title=_json_ld_scalar(title),
+        servings=_json_ld_scalar(recipe.get("recipeYield")),
+        prep_time=_iso_duration_to_human(recipe.get("prepTime")),
+        cook_time=_iso_duration_to_human(recipe.get("cookTime")),
+        cuisine=_json_ld_scalar(recipe.get("recipeCuisine")),
+        tags=_json_ld_tags(recipe),
+    )
 
 
 def extract_html_text(html: str, url: str) -> str:
@@ -326,13 +476,13 @@ def load_recipe_source(source: str) -> Dict[str, Any]:
         recipe = extract_json_ld_recipe(html)
         if recipe:
             logging.info("Found schema.org Recipe JSON-LD; using structured data.")
-            slug, ingredients, steps = recipe_from_json_ld(recipe)
-            if ingredients or steps:
+            parsed = recipe_from_json_ld(recipe)
+            if parsed.ingredients or parsed.steps:
                 logging.debug(
                     "JSON-LD yielded slug=%s, %d ingredient(s), %d step char(s).",
-                    slug, len(ingredients), len(steps),
+                    parsed.slug, len(parsed.ingredients), len(parsed.steps),
                 )
-                return {"images": [], "text": None, "preparsed": (slug, ingredients, steps)}
+                return {"images": [], "text": None, "preparsed": parsed}
             logging.debug("JSON-LD Recipe had no usable ingredients/steps; falling back to text extraction.")
 
         text = extract_html_text(html, source)
@@ -373,11 +523,27 @@ def _use_anthropic() -> bool:
     return val in ("1", "true", "yes")
 
 
+def _build_prompt(base_prompt: str, custom_instructions: Optional[str]) -> str:
+    if not custom_instructions or not custom_instructions.strip():
+        return base_prompt
+    modification_block = (
+        f"\nMODIFICATIONS: Apply the following changes to the recipe as you extract it "
+        f"(swap ingredients, adjust quantities, rename, etc.):\n{custom_instructions.strip()}\n"
+    )
+    # Insert before the final "Return the final output" line so the schema instruction stays last.
+    marker = "Return the final output"
+    idx = base_prompt.find(marker)
+    if idx != -1:
+        return base_prompt[:idx] + modification_block + base_prompt[idx:]
+    return base_prompt + modification_block
+
+
 def parse_with_llm(
     images: Optional[List[bytes]] = None,
     text: Optional[str] = None,
     model_name: Optional[str] = None,
-) -> Tuple[Optional[str], List[Ingredient], str]:
+    custom_instructions: Optional[str] = None,
+) -> ParsedRecipe:
     """Extract recipe fields from images and/or page text.
 
     Dispatches to the Anthropic API when USE_ANTHROPIC=true, otherwise uses Ollama.
@@ -386,7 +552,7 @@ def parse_with_llm(
     """
     if not images and not text:
         logging.error("No images or text to process.")
-        return None, [], ""
+        return ParsedRecipe(slug="")
 
     use_anthropic = _use_anthropic()
     backend = "anthropic" if use_anthropic else "ollama"
@@ -397,7 +563,8 @@ def parse_with_llm(
         vision_model = model_name or os.environ.get("OLLAMA_MODEL", "qwen2.5vl:3b")
         model_id = vision_model if images else (text_model or vision_model)
 
-    prompt = _IMAGE_PROMPT if images else _TEXT_PROMPT
+    base_prompt = _IMAGE_PROMPT if images else _TEXT_PROMPT
+    prompt = _build_prompt(base_prompt, custom_instructions)
     cache_key = cache.compute_key(
         images=images,
         text=text,
@@ -409,40 +576,36 @@ def parse_with_llm(
 
     cached = cache.load(cache_key)
     if cached is not None:
-        slug, ingredient_dicts, steps = cached
-        ingredients = [Ingredient(**i) for i in ingredient_dicts]
+        parsed = _parsed_recipe_from_dict(cached)
         logging.info(
             "Cache hit (%s): reusing %d ingredient(s) for slug=%s; skipping LLM call.",
-            cache_key[:12], len(ingredients), slug,
+            cache_key[:12], len(parsed.ingredients), parsed.slug,
         )
-        return slug, ingredients, steps
+        return parsed
 
     if use_anthropic:
-        result = parse_with_claude(images=images, text=text, model_name=model_id)
+        parsed = parse_with_claude(images=images, text=text, model_name=model_id, prompt=prompt)
     else:
-        result = _parse_with_ollama(images=images, text=text, model_id=model_id)
+        parsed = _parse_with_ollama(images=images, text=text, model_id=model_id, prompt=prompt)
 
-    slug, ingredients, steps = result
-    if slug and (ingredients or steps):
-        cache.store(
-            cache_key,
-            slug,
-            [i.model_dump() for i in ingredients],
-            steps,
-        )
-    return result
+    if not parsed.is_empty:
+        cache.store(cache_key, _recipe_to_cache_payload(parsed))
+    return parsed
 
 
 def _parse_with_ollama(
     images: Optional[List[bytes]],
     text: Optional[str],
     model_id: str,
-) -> Tuple[Optional[str], List[Ingredient], str]:
+    prompt: Optional[str] = None,
+) -> ParsedRecipe:
+    image_prompt = prompt or _IMAGE_PROMPT
+    text_prompt = prompt or _TEXT_PROMPT
     if images:
-        message: Dict[str, Any] = {"role": "user", "content": _IMAGE_PROMPT, "images": images}
+        message: Dict[str, Any] = {"role": "user", "content": image_prompt, "images": images}
         log_label = "document images"
     else:
-        message = {"role": "user", "content": _TEXT_PROMPT + (text or "")}
+        message = {"role": "user", "content": text_prompt + (text or "")}
         log_label = "page text"
 
     try:
@@ -456,20 +619,16 @@ def _parse_with_ollama(
         )
 
         result_json = response.message.content
-        parsed_data = json.loads(result_json)
-        ingredients = [Ingredient(**i) for i in parsed_data.get("ingredients", [])]
-
-        slug = parsed_data.get("recipe_name_slug", "unknown-recipe")
-        steps = parsed_data.get("steps", "")
+        parsed = _parsed_recipe_from_dict(json.loads(result_json))
         logging.info(
             "Ollama extracted slug=%s, %d ingredient(s), %d step char(s).",
-            slug, len(ingredients), len(steps),
+            parsed.slug, len(parsed.ingredients), len(parsed.steps),
         )
-        return slug, ingredients, steps
+        return parsed
 
     except Exception as e:
         logging.error("Error communicating with Ollama: %s", e)
-        return None, [], ""
+        return ParsedRecipe(slug="")
 
 
 _INGREDIENT_FORMAT = """
@@ -482,21 +641,30 @@ For each ingredient extract:
 
 Do not write "juice of one lemon" — instead name="lemon", quantity="1", prep_note="juiced"."""
 
+_METADATA_FORMAT = """Also extract recipe metadata when present (leave blank/empty if not stated — do not invent):
+- title: the human-readable recipe name
+- servings: yield as written (e.g., "4 servings", "12 muffins")
+- prep_time / cook_time: as written (e.g., "15 minutes", "1 hour")
+- cuisine: cuisine or category if evident (e.g., "Italian", "dessert")
+- tags: a few short lowercase keyword tags (e.g., "vegetarian", "one-pot", "weeknight")"""
+
 _IMAGE_PROMPT = f"""You are an expert recipe parser. I have provided you with images of a recipe document.
-Extract EXACTLY three fields:
+Extract the recipe into the required fields:
 1. A concise, URL-friendly, all-lowercase slug for this recipe (e.g., "tuscan-chicken"). Max 4 words.
 2. A structured list of ingredients.
 3. The preparation steps / instructions.
 {_INGREDIENT_FORMAT}
+{_METADATA_FORMAT}
 Format the steps section preserving the original detail and structure using markdown.
 Return the final output exactly as requested by the schema. Do not add conversational text."""
 
 _TEXT_PROMPT = f"""You are an expert recipe parser. I have provided the text of a recipe web page.
-Extract EXACTLY three fields:
+Extract the recipe into the required fields:
 1. A concise, URL-friendly, all-lowercase slug for this recipe (e.g., "tuscan-chicken"). Max 4 words.
 2. A structured list of ingredients.
 3. The preparation steps / instructions.
 {_INGREDIENT_FORMAT}
+{_METADATA_FORMAT}
 Format the steps section preserving the original detail and structure using markdown.
 Ignore navigation, ads, comments, and other non-recipe content.
 Return the final output exactly as requested by the schema. Do not add conversational text.
@@ -516,22 +684,25 @@ def parse_with_claude(
     images: Optional[List[bytes]] = None,
     text: Optional[str] = None,
     model_name: Optional[str] = None,
-) -> Tuple[Optional[str], List[Ingredient], str]:
+    prompt: Optional[str] = None,
+) -> ParsedRecipe:
     """Extract recipe fields using the Anthropic API with forced tool_use for structured output."""
     try:
         import anthropic
     except ImportError:
         logging.error("anthropic package not installed. Run: pip install anthropic")
-        return None, [], ""
+        return ParsedRecipe(slug="")
 
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         logging.error("ANTHROPIC_API_KEY not set.")
-        return None, [], ""
+        return ParsedRecipe(slug="")
 
     model = model_name or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
     client = anthropic.Anthropic(api_key=api_key)
 
+    image_prompt = prompt or _IMAGE_PROMPT
+    text_prompt = prompt or _TEXT_PROMPT
     if images:
         content: List[Any] = []
         for img_bytes in images:
@@ -553,10 +724,10 @@ def parse_with_claude(
                     "data": base64.standard_b64encode(img_bytes).decode("utf-8"),
                 },
             })
-        content.append({"type": "text", "text": _IMAGE_PROMPT})
+        content.append({"type": "text", "text": image_prompt})
         log_label = "document images"
     else:
-        content = [{"type": "text", "text": _TEXT_PROMPT + (text or "")}]
+        content = [{"type": "text", "text": text_prompt + (text or "")}]
         log_label = "page text"
 
     try:
@@ -575,43 +746,63 @@ def parse_with_claude(
         )
         if not tool_use_block:
             logging.error("Claude did not return a tool_use block.")
-            return None, [], ""
+            return ParsedRecipe(slug="")
 
-        parsed = tool_use_block.input
-        ingredients = [Ingredient(**i) for i in parsed.get("ingredients", [])]
-        slug = parsed.get("recipe_name_slug", "unknown-recipe")
-        steps = parsed.get("steps", "")
+        parsed = _parsed_recipe_from_dict(tool_use_block.input)
         logging.info(
             "Claude extracted slug=%s, %d ingredient(s), %d step char(s).",
-            slug, len(ingredients), len(steps),
+            parsed.slug, len(parsed.ingredients), len(parsed.steps),
         )
-        return slug, ingredients, steps
+        return parsed
 
     except Exception as e:
         logging.error("Error communicating with Anthropic API: %s", e)
-        return None, [], ""
+        return ParsedRecipe(slug="")
+
+
+def build_metadata(final_name: str, parsed: ParsedRecipe, source: str = "") -> Dict[str, Any]:
+    """Assemble the metadata.json payload for a parsed recipe."""
+    meta = parsed.metadata()
+    meta["slug"] = final_name
+    if not meta.get("title"):
+        meta["title"] = humanize_slug(final_name)
+    meta["source"] = source
+    meta["parsed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    meta["ingredient_count"] = len(parsed.ingredients)
+    return meta
 
 
 def write_recipe_output(
     data_dir: str,
     final_name: str,
-    ingredients: List[Ingredient],
-    steps: str,
-) -> Tuple[Path, Path]:
+    parsed: ParsedRecipe,
+    source: str = "",
+) -> Tuple[Path, Path, Path]:
     recipe_dir = Path(os.getcwd()) / data_dir / final_name
     recipe_dir.mkdir(parents=True, exist_ok=True)
 
     ingredients_file = recipe_dir / "ingredients.json"
     steps_file = recipe_dir / "steps.md"
+    metadata_file = recipe_dir / "metadata.json"
 
     with open(ingredients_file, "w", encoding="utf-8") as f:
-        json.dump([i.model_dump() for i in ingredients], f, indent=2, ensure_ascii=False)
+        json.dump([i.model_dump() for i in parsed.ingredients], f, indent=2, ensure_ascii=False)
 
     with open(steps_file, "w", encoding="utf-8") as f:
         f.write("# Steps\n\n")
-        f.write(steps if steps else "No steps/instructions found.\n")
+        f.write(parsed.steps if parsed.steps else "No steps/instructions found.\n")
 
-    return ingredients_file, steps_file
+    with open(metadata_file, "w", encoding="utf-8") as f:
+        json.dump(build_metadata(final_name, parsed, source), f, indent=2, ensure_ascii=False)
+
+    # Refresh the recipe catalog so the picker/search see this recipe immediately.
+    try:
+        from processing.recipe_index import update_index
+        update_index(recipe_dir.parent, final_name)
+    except Exception as e:  # indexing is best-effort; never fail a parse over it
+        logging.warning("Could not update recipe index: %s", e)
+
+    return ingredients_file, steps_file, metadata_file
 
 
 def main():
@@ -649,6 +840,16 @@ def main():
         help="Use the Anthropic API instead of local Ollama (requires ANTHROPIC_API_KEY; also set via USE_ANTHROPIC=true).",
     )
     parser.add_argument(
+        "--instructions",
+        default=None,
+        metavar="TEXT",
+        help=(
+            "Custom modifications to apply while parsing, e.g. "
+            "'swap chicken for tofu' or 'make it gluten-free'. "
+            "Ignored when the recipe is read directly from structured JSON-LD data (no LLM call)."
+        ),
+    )
+    parser.add_argument(
         "--import-groceries",
         action="store_true",
         help="After parsing, import ingredients into macOS Reminders (Groceries list). macOS only.",
@@ -679,32 +880,41 @@ def main():
     logging.info("Parsing recipe: %s", args.input_source)
 
     if loaded.get("preparsed"):
-        inferred_name, ingredients, steps = loaded["preparsed"]
+        if args.instructions:
+            logging.warning(
+                "--instructions ignored: recipe was read from structured JSON-LD data (no LLM call)."
+            )
+        parsed = loaded["preparsed"]
     elif loaded.get("text"):
-        inferred_name, ingredients, steps = parse_with_llm(text=loaded["text"], model_name=args.model)
+        parsed = parse_with_llm(
+            text=loaded["text"], model_name=args.model, custom_instructions=args.instructions
+        )
     else:
         images = loaded.get("images") or []
         if not images:
             logging.error("Failed to load document imagery. Aborting.")
             return
-        inferred_name, ingredients, steps = parse_with_llm(images=images, model_name=args.model)
+        parsed = parse_with_llm(
+            images=images, model_name=args.model, custom_instructions=args.instructions
+        )
 
     env_name = os.environ.get("RECIPE_NAME")
-    final_name = args.name or env_name or inferred_name
+    final_name = args.name or env_name or parsed.slug
     if not final_name:
         final_name = "unnamed-recipe"
     logging.debug(
         "Resolved recipe name '%s' (--name=%s, RECIPE_NAME=%s, inferred=%s).",
-        final_name, args.name, env_name, inferred_name,
+        final_name, args.name, env_name, parsed.slug,
     )
 
-    ingredients_file, steps_file = write_recipe_output(
-        args.data_dir, final_name, ingredients, steps
+    ingredients_file, steps_file, metadata_file = write_recipe_output(
+        args.data_dir, final_name, parsed, source=args.input_source
     )
 
     logging.info("Success! Wrote structured recipe files to:")
     logging.info("  - %s", ingredients_file)
     logging.info("  - %s", steps_file)
+    logging.info("  - %s", metadata_file)
 
     if args.import_groceries:
         if sys.platform != "darwin":

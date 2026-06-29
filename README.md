@@ -13,7 +13,7 @@ The repo is split into two sections:
 
 **Groceries** (`groceries/`) — using processed recipes:
 
-3. **Search & import** — Run an interactive search over your parsed recipe library and add ingredients to the **Groceries** Reminders list in one step.
+3. **Search & import** — Search your parsed recipe library by **title, ingredients, or tags** and add ingredients to the **Groceries** Reminders list in one step. Optionally **scale** quantities to a different serving size, or **merge several recipes** into one deduped shopping list.
 
 Parsing runs in Docker. Reminders import and iCloud sync run on the **Mac host** only (AppleScript and iCloud Drive aren't available inside a container).
 
@@ -62,6 +62,7 @@ Output appears under `data/recipes-formatted/tuscan-chicken/`:
 
 - `ingredients.json`
 - `steps.md`
+- `metadata.json` (title, servings, prep/cook time, cuisine, tags, source)
 
 First run downloads the Ollama model and may take several minutes.
 
@@ -101,16 +102,20 @@ recipe-manager/
 ├── processing/
 │   ├── parse_recipe.py          # Core parser (PDF/image/text/URL → structured output)
 │   ├── batch_parse_recipes.py   # Batch-parse all files in recipes-unformatted/
+│   ├── recipe_index.py          # Build/refresh the recipe catalog (index.json)
+│   ├── search_recipes.py        # Search recipes by title / ingredients / tags
+│   ├── quantity.py              # Parse, scale, and format ingredient quantities
 │   └── sync_to_icloud.py        # Publish processed recipes to a shared iCloud folder (host only)
 ├── groceries/
-│   ├── import_groceries.py      # macOS Reminders import (host only)
+│   ├── import_groceries.py      # macOS Reminders import, incl. scaling + multi-recipe (host only)
+│   ├── aggregate.py             # Merge several recipes into one shopping list
 │   └── pick_recipe.py           # Interactive recipe search + grocery import
 ├── run_docker.sh            # Recommended entry point (Docker + optional --groceries / --sync)
 ├── docker-compose.yml       # Ollama + recipe parser service
 ├── Dockerfile
 ├── data/
 │   ├── recipes-unformatted/ # Source files (PDF, images, .txt, .md, .docx, etc.)
-│   └── recipes-formatted/   # Parser output (slug/ingredients.json, steps.md)
+│   └── recipes-formatted/   # Parser output (index.json + slug/ingredients.json, steps.md, metadata.json)
 └── Makefile                 # docker-cleanup helper
 ```
 
@@ -218,11 +223,19 @@ Search your parsed recipe library and add ingredients to Reminders in one comman
 python3 groceries/pick_recipe.py
 ```
 
-If [fzf](https://github.com/junegunn/fzf) is installed, you get a live-filter search — type to narrow, arrow keys to navigate, Enter to select. Without fzf, it falls back to a simple text filter and numbered list.
+Search matches **titles, ingredients, and tags** (not just the folder name), so typing `spinach` surfaces every recipe that uses it. If [fzf](https://github.com/junegunn/fzf) is installed, you get a live-filter search — type to narrow, arrow keys to navigate, Enter to select. Without fzf, it falls back to a text filter and numbered list.
 
 ```bash
 python3 groceries/pick_recipe.py --dry-run        # preview ingredients without touching Reminders
 python3 groceries/pick_recipe.py --list "Shopping List"  # use a different Reminders list
+python3 groceries/pick_recipe.py --scale 2        # double the quantities
+python3 groceries/pick_recipe.py --servings 8     # scale to 8 servings (uses the recipe's metadata)
+```
+
+To search from the command line without importing anything:
+
+```bash
+python3 processing/search_recipes.py chicken spinach
 ```
 
 ### Mode 5: Grocery import only
@@ -233,6 +246,13 @@ Use this when you already have parsed `ingredients.json` files and only need Rem
 # By recipe slug
 python3 groceries/import_groceries.py tuscan-chicken
 
+# Merge several recipes into one deduped shopping list (quantities summed by unit)
+python3 groceries/import_groceries.py tuscan-chicken chickpea-curry apple-pie
+
+# Scale quantities while importing
+python3 groceries/import_groceries.py tuscan-chicken --scale 2      # double
+python3 groceries/import_groceries.py tuscan-chicken --servings 8   # scale to 8 servings
+
 # By explicit file or recipe directory
 python3 groceries/import_groceries.py --file data/recipes-formatted/tuscan-chicken/ingredients.json
 python3 groceries/import_groceries.py --file data/recipes-formatted/tuscan-chicken
@@ -241,9 +261,13 @@ python3 groceries/import_groceries.py --file data/recipes-formatted/tuscan-chick
 | Flag | Description |
 |------|-------------|
 | `--dry-run` | Print ingredient lines without touching Reminders |
-| `--note` | Set the reminder body (default for slug import: `from <slug>`) |
+| `--scale` | Multiply quantities by a factor (e.g. `2` to double) |
+| `--servings` | Scale to a target serving count, using the recipe's `metadata.json` servings as the base |
+| `--include-optional` | Include ingredients marked optional (skipped by default) |
 | `--list` | Reminders list name (default: `Groceries`) |
 | `--data-dir` | Base `data/` directory for slug lookup |
+
+When multiple recipes are given, ingredients with the same name are merged and quantities sharing a unit are summed (`1 cup` + `1/2 cup` → `1 1/2 cup`); incompatible or unparseable amounts (`to taste`) are listed side by side with ` + `.
 
 ### Mode 6: Publish to a shared iCloud folder
 
@@ -286,12 +310,15 @@ Or do it automatically right after parsing with `--sync` (see Modes 1 and 2):
 Each parsed recipe gets its own directory:
 
 ```
-data/recipes-formatted/<recipe-slug>/
-├── ingredients.json  # Structured ingredients (name, quantity, prep_note, section, optional)
-└── steps.md          # Markdown instructions
+data/recipes-formatted/
+├── index.json            # Generated catalog of all recipes (title, metadata, ingredient names)
+└── <recipe-slug>/
+    ├── ingredients.json  # Structured ingredients (name, quantity, prep_note, section, optional)
+    ├── steps.md          # Markdown instructions
+    └── metadata.json     # title, servings, prep/cook time, cuisine, tags, source, parsed_at
 ```
 
-`groceries/import_groceries.py` reads `ingredients.json`: each entry becomes one Reminders title (`name (quantity)`), tagged with the recipe slug and any section as `#tags`. Items marked `optional` are skipped unless `--include-optional` is passed.
+`metadata.json` is written on every parse, and `index.json` is refreshed alongside it (rebuild manually with `python3 processing/recipe_index.py`). `groceries/import_groceries.py` reads `ingredients.json`: each entry becomes one Reminders title (`name (quantity)`) with the recipe name and any section in the reminder's note. Items marked `optional` are skipped unless `--include-optional` is passed.
 
 ## Supported inputs
 

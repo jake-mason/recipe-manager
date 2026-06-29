@@ -15,10 +15,11 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 # Bump when the cached payload shape changes in a backward-incompatible way.
-CACHE_VERSION = 1
+# v2: payload is the full recipe dict (slug + ingredients + steps + metadata fields).
+CACHE_VERSION = 2
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -85,8 +86,8 @@ def _path_for(key: str) -> Path:
     return cache_dir() / f"{key}.json"
 
 
-def load(key: str) -> Optional[Tuple[str, List[dict], str]]:
-    """Return (slug, ingredient_dicts, steps) for a cache hit, else None."""
+def load(key: str) -> Optional[dict]:
+    """Return the cached recipe payload dict for a cache hit, else None."""
     if not cache_enabled():
         logger.debug("Cache disabled (RECIPE_CACHE_DISABLED); not checking for key %s.", key[:12])
         return None
@@ -100,16 +101,17 @@ def load(key: str) -> Optional[Tuple[str, List[dict], str]]:
     try:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        result = payload["slug"], payload["ingredients"], payload["steps"]
-        logger.debug("Cache hit (%s): loaded %s from %s.", key[:12], payload["slug"], path)
-        return result
+        if not isinstance(payload, dict) or "ingredients" not in payload:
+            raise ValueError("payload missing expected keys")
+        logger.debug("Cache hit (%s): loaded %s from %s.", key[:12], payload.get("recipe_name_slug"), path)
+        return payload
     except (OSError, ValueError, KeyError) as e:
         logger.warning("Ignoring unreadable cache entry %s: %s", path.name, e)
         return None
 
 
-def store(key: str, slug: str, ingredients: List[dict], steps: str) -> None:
-    """Persist a parse result. Failures are logged but never raised."""
+def store(key: str, payload: dict) -> None:
+    """Persist a parse result payload dict. Failures are logged but never raised."""
     if not cache_enabled():
         logger.debug("Cache disabled (RECIPE_CACHE_DISABLED); not storing key %s.", key[:12])
         return
@@ -118,15 +120,11 @@ def store(key: str, slug: str, ingredients: List[dict], steps: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(
-                {"slug": slug, "ingredients": ingredients, "steps": steps},
-                f,
-                ensure_ascii=False,
-            )
+            json.dump(payload, f, ensure_ascii=False)
         tmp.replace(path)
         logger.info(
             "Cached parse result (%s) for slug=%s; future identical inputs will skip the LLM.",
-            key[:12], slug,
+            key[:12], payload.get("recipe_name_slug"),
         )
     except OSError as e:
         logger.warning("Could not write cache entry %s: %s", path.name, e)

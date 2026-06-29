@@ -30,10 +30,10 @@ class TestLoadRecipeSourceUrl:
             result = load_recipe_source("https://example.com/recipe")
 
         assert "preparsed" in result
-        slug, ingredients, steps = result["preparsed"]
-        assert slug == "classic-lasagna"
-        assert any(i.name == "Lasagna noodles (12)" for i in ingredients)
-        assert "Boil noodles" in steps
+        parsed = result["preparsed"]
+        assert parsed.slug == "classic-lasagna"
+        assert any(i.name == "Lasagna noodles (12)" for i in parsed.ingredients)
+        assert "Boil noodles" in parsed.steps
 
     def test_url_with_plain_html_returns_text(self):
         html_bytes = SAMPLE_PLAIN_HTML.encode()
@@ -126,12 +126,15 @@ class TestEndToEndParseFlow:
             "Ingredients: eggs, flour, sugar. Steps: mix, bake 30 min.", encoding="utf-8"
         )
 
-        from processing.parse_recipe import Ingredient
+        from processing.parse_recipe import Ingredient, ParsedRecipe
         mock_ingredients = [
             Ingredient(name="Egg", quantity="3", prep_note="", section="", optional=False),
             Ingredient(name="Flour", quantity="2 cups", prep_note="", section="", optional=False),
         ]
-        mock_result = ("banana-cake", mock_ingredients, "1. Mix.\n2. Bake 30 min.")
+        mock_result = ParsedRecipe(
+            slug="banana-cake", ingredients=mock_ingredients,
+            steps="1. Mix.\n2. Bake 30 min.", title="Banana Cake",
+        )
 
         with patch("processing.parse_recipe.parse_with_llm", return_value=mock_result):
             from processing.parse_recipe import main

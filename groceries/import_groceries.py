@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Set
 
+# Allow running as a plain script while resolving sibling packages.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from processing.quantity import scale_factor_for_servings, scale_quantity
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 DEFAULT_LIST_NAME = "Groceries"
@@ -36,8 +41,13 @@ def parse_ingredients_json(
     path: Path,
     include_optional: bool = False,
     recipe_name: Optional[str] = None,
+    scale_factor: float = 1.0,
 ) -> list[IngredientItem]:
-    """Load ingredients.json and return structured IngredientItems."""
+    """Load ingredients.json and return structured IngredientItems.
+
+    When ``scale_factor`` differs from 1.0, numeric quantities are scaled (e.g.
+    doubled); quantities without a number ("to taste") are left as-is.
+    """
     if recipe_name is None:
         recipe_name = path.parent.name
     # Convert slug to human-readable name (e.g. "shrimp-and-grits" → "Shrimp and Grits")
@@ -54,15 +64,19 @@ def parse_ingredients_json(
     seen: Set[tuple] = set()
     for item in data:
         if item.get("optional") and not include_optional:
+            logging.debug("Skipping optional ingredient: %s", item.get("name", "").strip())
             continue
         name = item.get("name", "").strip()
         if not name:
             continue
         quantity = item.get("quantity", "").strip()
+        if scale_factor != 1.0 and quantity:
+            quantity = scale_quantity(quantity, scale_factor)
         section = _simplify_section(item.get("section", "").strip())
         display_name = f"{name} ({quantity})" if quantity else name
         key = (name.casefold(), quantity.casefold())
         if key in seen:
+            logging.debug("Skipping duplicate ingredient: %s", display_name)
             continue
         seen.add(key)
         items.append(IngredientItem(name=display_name, recipe_name=display_recipe_name, section=section))
@@ -143,13 +157,13 @@ def _verify_list_exists(list_name: str) -> None:
 
 
 def get_existing_reminder_names(list_name: str) -> Set[str]:
+    # Fetch names as a list in one shot to avoid O(n²) string concatenation in AppleScript.
     script = f"""
     tell application "Reminders"
         tell list "{_applescript_escape(list_name)}"
-            set out to ""
-            repeat with r in reminders
-                set out to out & (name of r) & linefeed
-            end repeat
+            set AppleScript's text item delimiters to linefeed
+            set out to (name of (reminders whose completed is false)) as text
+            set AppleScript's text item delimiters to ""
             return out
         end tell
     end tell
@@ -225,6 +239,75 @@ def add_to_reminders(
     return len(to_add)
 
 
+def resolve_scale_factor(
+    ingredients_path: Path,
+    scale: Optional[float],
+    servings: Optional[float],
+) -> float:
+    """Resolve the quantity scale factor from --scale or --servings (1.0 if neither)."""
+    if scale is not None:
+        return scale
+    if servings is None:
+        return 1.0
+
+    metadata_path = ingredients_path.parent / "metadata.json"
+    base_servings = ""
+    if metadata_path.exists():
+        try:
+            base_servings = str(json.loads(metadata_path.read_text(encoding="utf-8")).get("servings", ""))
+        except (OSError, ValueError) as e:
+            logging.debug("Could not read servings from %s: %s", metadata_path, e)
+
+    factor = scale_factor_for_servings(base_servings, servings)
+    if factor is None:
+        logging.warning(
+            "Could not determine base servings (metadata servings=%r); not scaling.",
+            base_servings or None,
+        )
+        return 1.0
+    logging.info("Scaling to %g servings (factor %.3g from base '%s').", servings, factor, base_servings)
+    return factor
+
+
+def recipe_display_name(ingredients_path: Path, slug: Optional[str] = None) -> str:
+    """Human-readable recipe name from metadata.json title, falling back to the slug."""
+    metadata_path = ingredients_path.parent / "metadata.json"
+    if metadata_path.exists():
+        try:
+            title = json.loads(metadata_path.read_text(encoding="utf-8")).get("title")
+            if title:
+                return str(title)
+        except (OSError, ValueError):
+            pass
+    from processing.parse_recipe import humanize_slug
+    return humanize_slug(slug or ingredients_path.parent.name)
+
+
+def aggregated_items(
+    ingredient_paths: list[Path],
+    slugs: list[Optional[str]],
+    include_optional: bool,
+    scale: Optional[float],
+    servings: Optional[float],
+) -> list[IngredientItem]:
+    """Merge several recipes' ingredients into a single deduped IngredientItem list."""
+    from groceries.aggregate import aggregate
+
+    recipes = []
+    factors = []
+    for path, slug in zip(ingredient_paths, slugs):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        recipes.append((recipe_display_name(path, slug), data))
+        factors.append(resolve_scale_factor(path, scale, servings))
+
+    merged = aggregate(recipes, include_optional=include_optional, scale_factors=factors)
+    items = []
+    for m in merged:
+        display_name = f"{m.name} ({m.quantity})" if m.quantity else m.name
+        items.append(IngredientItem(name=display_name, recipe_name=" + ".join(m.recipes)))
+    return items
+
+
 def main() -> int:
     project_dir = Path(__file__).resolve().parent.parent
     default_data_dir = project_dir / "data"
@@ -233,9 +316,10 @@ def main() -> int:
         description="Import parsed recipe ingredients into macOS Reminders (Groceries list)."
     )
     parser.add_argument(
-        "slug",
-        nargs="?",
-        help="Recipe slug (e.g. tuscan-chicken). Resolves under data/recipes-formatted/ or data/.",
+        "slugs",
+        nargs="*",
+        help="One or more recipe slugs (e.g. tuscan-chicken). Multiple slugs are merged "
+             "into a single combined shopping list. Resolves under data/recipes-formatted/ or data/.",
     )
     parser.add_argument(
         "--file",
@@ -259,6 +343,18 @@ def main() -> int:
         help="Include ingredients marked optional (skipped by default).",
     )
     parser.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        help="Multiply ingredient quantities by this factor (e.g. 2 to double).",
+    )
+    parser.add_argument(
+        "--servings",
+        type=float,
+        default=None,
+        help="Scale to this many servings (uses the recipe's metadata.json servings as the base).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print items without creating reminders.",
@@ -275,21 +371,39 @@ def main() -> int:
         logging.getLogger().setLevel(logging.DEBUG)
         logging.debug("Verbose logging enabled.")
 
-    if not args.slug and not args.file:
-        parser.error("Provide a recipe slug or --file path.")
+    if not args.slugs and not args.file:
+        parser.error("Provide one or more recipe slugs or a --file path.")
 
+    if args.scale is not None and args.servings is not None:
+        parser.error("Use either --scale or --servings, not both.")
+
+    data_dir = args.data_dir.resolve()
     try:
-        ingredients_path = resolve_ingredients_file(
-            args.slug,
-            args.file,
-            args.data_dir.resolve(),
-        )
-        items = parse_ingredients_json(
-            ingredients_path,
-            include_optional=args.include_optional,
-            recipe_name=args.slug,
-        )
-        logging.info("Read %d ingredient(s) from %s", len(items), ingredients_path)
+        # Resolve every requested source to an ingredients.json path.
+        sources: list[tuple[Optional[str], Path]] = []
+        for slug in args.slugs:
+            sources.append((slug, resolve_ingredients_file(slug, None, data_dir)))
+        if args.file:
+            sources.append((None, resolve_ingredients_file(None, args.file, data_dir)))
+
+        if len(sources) == 1:
+            slug, ingredients_path = sources[0]
+            scale_factor = resolve_scale_factor(ingredients_path, args.scale, args.servings)
+            items = parse_ingredients_json(
+                ingredients_path,
+                include_optional=args.include_optional,
+                recipe_name=slug,
+                scale_factor=scale_factor,
+            )
+            logging.info("Read %d ingredient(s) from %s", len(items), ingredients_path)
+        else:
+            slugs = [s for s, _ in sources]
+            paths = [p for _, p in sources]
+            items = aggregated_items(
+                paths, slugs, args.include_optional, args.scale, args.servings
+            )
+            logging.info("Merged %d recipe(s) into %d ingredient(s).", len(sources), len(items))
+
         add_to_reminders(
             items,
             list_name=args.list,
