@@ -21,6 +21,7 @@ from processing.parse_recipe import (
     is_url,
     load_recipe_source,
     recipe_from_json_ld,
+    recipe_output_exists,
     slugify,
     write_recipe_output,
 )
@@ -400,6 +401,23 @@ class TestWriteRecipeOutput:
         index = json.loads((tmp_path / "index.json").read_text())
         assert any(r["slug"] == "tuscan-chicken" and r["title"] == "Tuscan Chicken"
                    for r in index["recipes"])
+
+
+# ---------------------------------------------------------------------------
+# recipe_output_exists
+# ---------------------------------------------------------------------------
+
+class TestRecipeOutputExists:
+    def test_false_when_never_parsed(self, tmp_path):
+        assert recipe_output_exists(str(tmp_path), "tuscan-chicken") is False
+
+    def test_true_after_write_recipe_output(self, tmp_path):
+        write_recipe_output(str(tmp_path), "tuscan-chicken", _recipe([_ing("Chicken")], "1. Cook."))
+        assert recipe_output_exists(str(tmp_path), "tuscan-chicken") is True
+
+    def test_false_for_directory_missing_ingredients_json(self, tmp_path):
+        (tmp_path / "tuscan-chicken").mkdir(parents=True)
+        assert recipe_output_exists(str(tmp_path), "tuscan-chicken") is False
 
 
 # ---------------------------------------------------------------------------

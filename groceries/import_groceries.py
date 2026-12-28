@@ -5,7 +5,6 @@ import argparse
 import json
 import logging
 import re
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,14 +14,16 @@ from typing import Optional, Set
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from processing.quantity import scale_factor_for_servings, scale_quantity
+from groceries.reminders import (
+    DEFAULT_LIST_NAME,
+    _applescript_escape,
+    _require_macos,
+    _run_osascript,
+    get_existing_reminder_names,
+    verify_list_exists as _verify_list_exists,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-
-DEFAULT_LIST_NAME = "Groceries"
-
-# osascript blocks on the first-run macOS Automation permission dialog. Cap the
-# wait so a missed/unanswered prompt fails fast with guidance instead of hanging.
-OSASCRIPT_TIMEOUT_SECONDS = 60
 
 
 @dataclass
@@ -111,68 +112,6 @@ def resolve_ingredients_file(
 
     searched = ", ".join(str(p) for p in candidates)
     raise FileNotFoundError(f"No ingredients.json found for '{slug}'. Tried: {searched}")
-
-
-def _applescript_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _require_macos() -> None:
-    if sys.platform != "darwin":
-        raise OSError("Reminders import requires macOS (osascript is unavailable).")
-
-
-def _run_osascript(script: str) -> str:
-    logging.debug("Running osascript:\n%s", script)
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            timeout=OSASCRIPT_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
-            f"osascript timed out after {OSASCRIPT_TIMEOUT_SECONDS}s. This usually means "
-            "the macOS Automation permission prompt is waiting for a response — look for "
-            "the dialog (it can hide behind your editor) and click Allow, or grant access "
-            "under System Settings → Privacy & Security → Automation, then re-run."
-        )
-    if result.returncode != 0:
-        stderr = result.stderr.strip() or "osascript failed"
-        logging.debug("osascript exited %d: %s", result.returncode, stderr)
-        raise RuntimeError(stderr)
-    return result.stdout.strip()
-
-
-def _verify_list_exists(list_name: str) -> None:
-    script = f"""
-    tell application "Reminders"
-        if not (exists list "{_applescript_escape(list_name)}") then
-            error "Reminders list not found: {list_name}"
-        end if
-    end tell
-    """
-    _run_osascript(script)
-
-
-def get_existing_reminder_names(list_name: str) -> Set[str]:
-    # Fetch names as a list in one shot to avoid O(n²) string concatenation in AppleScript.
-    script = f"""
-    tell application "Reminders"
-        tell list "{_applescript_escape(list_name)}"
-            set AppleScript's text item delimiters to linefeed
-            set out to (name of (reminders whose completed is false)) as text
-            set AppleScript's text item delimiters to ""
-            return out
-        end tell
-    end tell
-    """
-    output = _run_osascript(script)
-    if not output:
-        return set()
-    names = {line.strip() for line in output.splitlines() if line.strip()}
-    return {name.casefold() for name in names}
 
 
 def _make_reminder_statement(item: IngredientItem) -> str:

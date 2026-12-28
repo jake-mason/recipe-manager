@@ -4,6 +4,7 @@
 
 IMPORT_GROCERIES=false
 SYNC_ICLOUD=false
+OVERWRITE=false
 INSTRUCTIONS=""
 POSITIONAL=()
 
@@ -15,6 +16,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --sync)
             SYNC_ICLOUD=true
+            shift
+            ;;
+        --overwrite)
+            OVERWRITE=true
             shift
             ;;
         --instructions)
@@ -33,11 +38,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [ "${#POSITIONAL[@]}" -lt 1 ] || [ "${#POSITIONAL[@]}" -gt 2 ]; then
-    echo "Usage: ./run_docker.sh <recipe_file_or_url> [recipe_name] [--groceries] [--sync] [--instructions \"text\"]"
+    echo "Usage: ./run_docker.sh <recipe_file_or_url> [recipe_name] [--groceries] [--sync] [--overwrite] [--instructions \"text\"]"
     echo "Example: ./run_docker.sh /path/to/shared/recipes/lasagna.pdf lasagna"
     echo "         ./run_docker.sh /path/to/shared/recipes/pizza.jpg"
     echo "         ./run_docker.sh https://example.com/recipe/print/ lasagna --groceries"
     echo "         ./run_docker.sh recipe.pdf --instructions \"swap chicken for tofu\""
+    echo "         ./run_docker.sh recipe.pdf lasagna --overwrite   # re-parse and replace an existing recipe"
     exit 1
 fi
 
@@ -64,6 +70,10 @@ fi
 
 if [ -n "$INSTRUCTIONS" ]; then
     PARSER_COMMAND+=("--instructions" "$INSTRUCTIONS")
+fi
+
+if [ "$OVERWRITE" = true ]; then
+    PARSER_COMMAND+=("--overwrite")
 fi
 
 export OUTPUT_DIR="${PROJECT_DIR}/data"

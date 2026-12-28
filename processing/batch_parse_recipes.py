@@ -39,12 +39,15 @@ def run_docker(
     dry_run: bool,
     groceries: bool,
     sync: bool,
+    overwrite: bool,
 ) -> int:
     cmd = [str(project_dir / "run_docker.sh"), str(file_path.resolve()), slug]
     if groceries:
         cmd.append("--groceries")
     if sync:
         cmd.append("--sync")
+    if overwrite:
+        cmd.append("--overwrite")
 
     display = " ".join(cmd)
     if dry_run:
@@ -90,6 +93,11 @@ def main() -> int:
         help="Pass --sync to each run_docker.sh invocation (push results to iCloud).",
     )
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Pass --overwrite to each run_docker.sh invocation (re-parse and replace recipes that already exist).",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -129,6 +137,7 @@ def main() -> int:
             dry_run=args.dry_run,
             groceries=args.groceries,
             sync=args.sync,
+            overwrite=args.overwrite,
         )
         if exit_code == 0:
             succeeded += 1

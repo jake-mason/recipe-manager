@@ -772,6 +772,11 @@ def build_metadata(final_name: str, parsed: ParsedRecipe, source: str = "") -> D
     return meta
 
 
+def recipe_output_exists(data_dir: str, slug: str) -> bool:
+    """Whether a recipe has already been parsed to <data_dir>/<slug>/ (used to guard --overwrite)."""
+    return (Path(os.getcwd()) / data_dir / slug / "ingredients.json").exists()
+
+
 def write_recipe_output(
     data_dir: str,
     final_name: str,
@@ -855,6 +860,11 @@ def main():
         help="After parsing, import ingredients into macOS Reminders (Groceries list). macOS only.",
     )
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite an existing recipe with the same slug. By default, parsing refuses if the output directory already exists.",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -870,6 +880,15 @@ def main():
     if args.use_anthropic:
         os.environ["USE_ANTHROPIC"] = "true"
         logging.debug("Using Anthropic API backend.")
+
+    env_name = os.environ.get("RECIPE_NAME")
+    requested_name = args.name or env_name
+    if requested_name and not args.overwrite and recipe_output_exists(args.data_dir, requested_name):
+        logging.error(
+            "Recipe '%s' already exists in %s. Pass --overwrite to replace it.",
+            requested_name, Path(args.data_dir) / requested_name,
+        )
+        return 1
 
     try:
         loaded = load_recipe_source(args.input_source)
@@ -898,14 +917,20 @@ def main():
             images=images, model_name=args.model, custom_instructions=args.instructions
         )
 
-    env_name = os.environ.get("RECIPE_NAME")
-    final_name = args.name or env_name or parsed.slug
+    final_name = requested_name or parsed.slug
     if not final_name:
         final_name = "unnamed-recipe"
     logging.debug(
         "Resolved recipe name '%s' (--name=%s, RECIPE_NAME=%s, inferred=%s).",
         final_name, args.name, env_name, parsed.slug,
     )
+
+    if not args.overwrite and recipe_output_exists(args.data_dir, final_name):
+        logging.error(
+            "Recipe '%s' already exists in %s. Pass --overwrite to replace it.",
+            final_name, Path(args.data_dir) / final_name,
+        )
+        return 1
 
     ingredients_file, steps_file, metadata_file = write_recipe_output(
         args.data_dir, final_name, parsed, source=args.input_source
@@ -927,4 +952,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

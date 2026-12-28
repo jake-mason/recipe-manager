@@ -1,7 +1,16 @@
-.PHONY: docker-cleanup docker-build docker-run test
+.PHONY: docker-cleanup docker-build docker-run test web web-backend web-frontend
 
 test:
 	python3 -m pytest tests/ -v
+
+web:
+	./run_web.sh
+
+web-backend:
+	python3 -m uvicorn server.main:app --reload --port 8000
+
+web-frontend:
+	cd frontend && npm run dev
 
 docker-cleanup:
 	docker compose down --volumes --remove-orphans --rmi all

@@ -6,24 +6,48 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Parses recipe files (PDF, image) or URLs into structured markdown (ingredients + steps) using a local LLM via Ollama, then optionally pushes ingredients into the macOS Reminders app (syncs to iOS) and/or publishes the processed output to a shared iCloud Drive folder.
 
-The code is split into two sections:
+The code is split into these sections:
 - **`processing/`** — generating structured recipes from input (`parse_recipe.py`, `batch_parse_recipes.py`, `sync_to_icloud.py`), maintaining the recipe catalog (`recipe_index.py`), searching it (`search_recipes.py`), and parsing/scaling quantities (`quantity.py`).
-- **`groceries/`** — selecting processed recipes and adding ingredients to the grocery list (`import_groceries.py`, `pick_recipe.py`), and merging several recipes into one shopping list (`aggregate.py`).
+- **`groceries/`** — selecting processed recipes and adding ingredients to the grocery list (`import_groceries.py`, `pick_recipe.py`), macOS Reminders access (`reminders.py`), and merging several recipes into one shopping list (`aggregate.py`).
+- **`server/`** — FastAPI backend for the local web UI (see "Web UI" below).
+- **`frontend/`** — React + Vite SPA for the local web UI.
 
-Both are Python packages (each has `__init__.py`). Scripts use absolute imports (e.g. `from groceries.import_groceries import ...`) and insert the repo root onto `sys.path` so they also work when run as plain scripts (`python3 processing/parse_recipe.py`).
+`processing/` and `groceries/` are Python packages (each has `__init__.py`). Scripts use absolute imports (e.g. `from groceries.import_groceries import ...`) and insert the repo root onto `sys.path` so they also work when run as plain scripts (`python3 processing/parse_recipe.py`).
+
+## Web UI
+
+A locally-hosted web UI (`server/` + `frontend/`) sits on top of the same CLI pipeline and data store, for day-to-day use without remembering CLI flags:
+
+```bash
+./run_web.sh          # starts both the backend (:8000) and frontend dev server (:5173) together
+# or separately:
+make web-backend       # python3 -m uvicorn server.main:app --reload --port 8000
+make web-frontend       # cd frontend && npm run dev
+```
+
+Open http://localhost:5173 (dev) — Vite proxies `/api/*` to the backend. Requires `npm install` in `frontend/` once, and the same `.venv`/`requirements.txt` + `requirements-web.txt` (`pip install -r requirements-web.txt`) on the host.
+
+- **`server/main.py`** — FastAPI app; mounts `server/routers/{recipes,groceries,chat,uploads}.py`. Runs natively on the Mac host (never in Docker) — required for `osascript`/Reminders access, exactly like `groceries/import_groceries.py` and `processing/sync_to_icloud.py` already do.
+- **`server/config.py`** — `DATA_DIR`/`SCRATCH_DIR`/`UPLOADS_DIR` as absolute paths. Every route goes through these rather than a relative string, since `write_recipe_output` silently misbehaves with a relative `data_dir` depending on CWD.
+- **Recipes** (`server/routers/recipes.py`) — read-only catalog/search/detail/scale-preview, wrapping `processing/recipe_index.py`, `processing/search_recipes.py`, `processing/quantity.py`.
+- **Groceries** (`server/routers/groceries.py`) — live view of, and pushes into, the "Groceries" Reminders list. Reminders is the single source of truth; nothing is cached. Backed by `groceries/reminders.py` (new shared AppleScript module: `list_reminders`, `complete_reminder`, `delete_reminder`, `add_ad_hoc_item`, plus the `_run_osascript`/`_applescript_escape`/`verify_list_exists`/`get_existing_reminder_names` helpers `groceries/import_groceries.py` also uses).
+- **Chat scratchpad** (`server/routers/chat.py`, `server/chat_store.py`) — chat with Claude to draft a recipe; the draft recipe is kept structured via a `update_draft_recipe` tool sharing `RecipeStructure`'s schema. Sessions persist as `data/scratch/<id>.json`. Publishing calls the same `write_recipe_output()` the CLI parser uses, with a slug-collision guard (409 + suggested alternatives) that the CLI itself doesn't have.
+- **Uploads** (`server/routers/uploads.py`, `server/jobs.py`) — parse a new recipe (file/URL) from the browser. `USE_ANTHROPIC=true` parses in-process (no Docker); `USE_ANTHROPIC=false` shells out to `run_docker.sh` like the CLI does. Job status is a plain in-memory dict (single local user, no queue needed).
+
+Tests: `tests/test_reminders.py`, `tests/test_server_*.py` — the osascript and Anthropic boundaries are always mocked; nothing in the automated suite touches your real Reminders list or spends real API calls.
 
 ## Common commands
 
 ```bash
 # Parse a single recipe via Docker (recommended)
-./run_docker.sh /path/to/recipe.pdf [recipe-slug] [--groceries] [--sync]
+./run_docker.sh /path/to/recipe.pdf [recipe-slug] [--groceries] [--sync] [--overwrite]
 
 # Parse all files in data/recipes-unformatted/ via Docker
-python3 processing/batch_parse_recipes.py [--dry-run] [--fail-fast] [--groceries] [--sync]
+python3 processing/batch_parse_recipes.py [--dry-run] [--fail-fast] [--groceries] [--sync] [--overwrite]
 
 # Parse natively (requires local Ollama at localhost:11434)
 export OLLAMA_HOST=http://localhost:11434
-python3 processing/parse_recipe.py /path/to/recipe.pdf --name my-slug [--import-groceries]
+python3 processing/parse_recipe.py /path/to/recipe.pdf --name my-slug [--import-groceries] [--overwrite]
 
 # Publish a processed recipe to the shared iCloud folder (macOS host, no Docker)
 python3 processing/sync_to_icloud.py <recipe-slug>          # needs RECIPE_ICLOUD_DIR or --icloud-dir
@@ -80,6 +104,8 @@ make docker-cleanup          # full teardown: containers, volumes, images
 **Docker split**: Parsing runs in a container (`recipe-manager-app` service in docker-compose.yml, entrypoint `processing/parse_recipe.py`) alongside an `ollama` service. The `run_docker.sh` script handles model pulling, volume mounts, and post-parse grocery import / iCloud sync on the Mac host (`--groceries`, `--sync`).
 
 **Name resolution**: Recipe slug priority is `--name` CLI arg → `RECIPE_NAME` env var → LLM-inferred `recipe_name_slug` field.
+
+**Overwrite guard**: `parse_recipe.py` refuses to parse into a slug that already has output (`recipe_output_exists()`, checked once eagerly for an explicit `--name`/`RECIPE_NAME` before the LLM call, and again against the resolved slug before `write_recipe_output()`) unless `--overwrite` is passed. `run_docker.sh` and `batch_parse_recipes.py` forward `--overwrite` through to the parser the same way they forward `--groceries`/`--sync`. This guard is CLI-only — `write_recipe_output()` itself stays an unconditional writer, since `server/routers/chat.py` and `server/routers/uploads.py` each layer their own collision policy on top of it (409 + explicit overwrite for chat publish; silent slug-suffixing for uploads).
 
 ## Configuration
 

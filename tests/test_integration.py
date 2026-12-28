@@ -1,12 +1,13 @@
 """Integration tests — mock at the network/subprocess/LLM boundary."""
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from processing.parse_recipe import load_recipe_source, write_recipe_output
+from processing.parse_recipe import Ingredient, ParsedRecipe, load_recipe_source, main, write_recipe_output
 from tests.conftest import SAMPLE_JSON_LD_HTML, SAMPLE_PLAIN_HTML
 
 
@@ -177,3 +178,83 @@ class TestEndToEndParseFlow:
         mock_llm.assert_not_called()
         out_dir = tmp_path / "out" / "classic-lasagna"
         assert (out_dir / "ingredients.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# main() — refuse-by-default overwrite guard
+# ---------------------------------------------------------------------------
+
+class TestOverwriteGuard:
+    def test_refuses_named_slug_that_already_exists(self, tmp_path):
+        """A collision on an explicit --name is caught before the LLM is even called."""
+        recipe_txt = tmp_path / "my_recipe.txt"
+        recipe_txt.write_text("Ingredients: eggs. Steps: mix.", encoding="utf-8")
+
+        out_dir = tmp_path / "out"
+        existing = out_dir / "banana-cake"
+        existing.mkdir(parents=True)
+        (existing / "ingredients.json").write_text("[]", encoding="utf-8")
+
+        mock_result = ParsedRecipe(slug="banana-cake", ingredients=[], steps="1. Mix.")
+
+        with patch("processing.parse_recipe.parse_with_llm", return_value=mock_result) as mock_llm:
+            test_args = [
+                "parse_recipe.py", str(recipe_txt),
+                "--name", "banana-cake",
+                "--data-dir", str(out_dir),
+            ]
+            with patch.object(sys, "argv", test_args):
+                exit_code = main()
+
+        assert exit_code == 1
+        mock_llm.assert_not_called()
+        assert (existing / "ingredients.json").read_text() == "[]"
+
+    def test_refuses_inferred_slug_that_already_exists(self, tmp_path):
+        """A collision on the LLM-inferred slug (no --name given) is still caught before writing."""
+        recipe_txt = tmp_path / "my_recipe.txt"
+        recipe_txt.write_text("Ingredients: eggs. Steps: mix.", encoding="utf-8")
+
+        out_dir = tmp_path / "out"
+        existing = out_dir / "banana-cake"
+        existing.mkdir(parents=True)
+        (existing / "ingredients.json").write_text("[]", encoding="utf-8")
+
+        mock_result = ParsedRecipe(slug="banana-cake", ingredients=[], steps="1. Mix.")
+
+        with patch("processing.parse_recipe.parse_with_llm", return_value=mock_result):
+            test_args = [
+                "parse_recipe.py", str(recipe_txt),
+                "--data-dir", str(out_dir),
+            ]
+            with patch.object(sys, "argv", test_args):
+                exit_code = main()
+
+        assert exit_code == 1
+        assert (existing / "ingredients.json").read_text() == "[]"
+
+    def test_overwrite_flag_replaces_existing_recipe(self, tmp_path):
+        recipe_txt = tmp_path / "my_recipe.txt"
+        recipe_txt.write_text("Ingredients: eggs, flour. Steps: mix, bake.", encoding="utf-8")
+
+        out_dir = tmp_path / "out"
+        existing = out_dir / "banana-cake"
+        existing.mkdir(parents=True)
+        (existing / "ingredients.json").write_text("[]", encoding="utf-8")
+
+        mock_ingredients = [Ingredient(name="Egg", quantity="3", prep_note="", section="", optional=False)]
+        mock_result = ParsedRecipe(slug="banana-cake", ingredients=mock_ingredients, steps="1. Mix.")
+
+        with patch("processing.parse_recipe.parse_with_llm", return_value=mock_result):
+            test_args = [
+                "parse_recipe.py", str(recipe_txt),
+                "--name", "banana-cake",
+                "--data-dir", str(out_dir),
+                "--overwrite",
+            ]
+            with patch.object(sys, "argv", test_args):
+                exit_code = main()
+
+        assert not exit_code
+        data = json.loads((existing / "ingredients.json").read_text())
+        assert any(i["name"] == "Egg" for i in data)
